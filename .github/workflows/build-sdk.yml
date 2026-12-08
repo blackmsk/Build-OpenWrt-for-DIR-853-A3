@@ -1,0 +1,111 @@
+# Fast build: patched mt76 kmods for D-Link DIR-853 A3 using the official OpenWrt SDK.
+# Builds only mac80211 + mt76 (no toolchain, no kernel, no full image), so it takes minutes, not hours.
+# Output: kmod-mt76-* / kmod-mt7615-* .apk files to install on a router running the SAME official release.
+#
+# Put this file in the repo as .github/workflows/build-sdk.yml
+# Requires patches/001-fix-expa-power.patch in the repo (already there).
+
+name: Fast mt76 kmod build (SDK) for DIR-853 A3
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'OpenWrt release version (must match the router, e.g. 25.12.6)'
+        required: true
+        default: '25.12.6'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      VER: ${{ inputs.version }}
+      TARGET: ramips
+      SUBTARGET: mt7621
+      # Higher than the official release number (r3 in 25.12.6) so that
+      # a daily "apk upgrade" does not replace the patched kmods with official ones.
+      CUSTOM_RELEASE: '103'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gettext git libncurses-dev libssl-dev python3 python3-setuptools \
+            rsync swig unzip zlib1g-dev file wget curl zstd
+
+      - name: Download and verify SDK
+        run: |
+          BASE="https://downloads.openwrt.org/releases/${VER}/targets/${TARGET}/${SUBTARGET}"
+          curl -fsSL "${BASE}/sha256sums" -o sha256sums
+          SDK=$(grep -o 'openwrt-sdk-[^ ]*\.tar\.zst' sha256sums | head -1)
+          echo "SDK file: ${SDK}"
+          curl -fsSLO "${BASE}/${SDK}"
+          grep " \*${SDK}$" sha256sums | sha256sum -c -
+          mkdir sdk
+          tar --zstd -xf "${SDK}" -C sdk --strip-components=1
+
+      - name: Update base feed and install mt76
+        working-directory: sdk
+        run: |
+          ./scripts/feeds update base
+          ./scripts/feeds install mt76
+
+      - name: Add patch and bump release number
+        working-directory: sdk
+        run: |
+          MT76_DIR=feeds/base/package/kernel/mt76
+          mkdir -p "${MT76_DIR}/patches"
+          cp ../patches/001-fix-expa-power.patch "${MT76_DIR}/patches/"
+          sed -i -E "s/^PKG_RELEASE[:?]*=.*/PKG_RELEASE:=${CUSTOM_RELEASE}/" "${MT76_DIR}/Makefile"
+          grep -n '^PKG_RELEASE' "${MT76_DIR}/Makefile"
+          ls -l "${MT76_DIR}/patches"
+
+      - name: Configure (only the packages we need)
+        working-directory: sdk
+        run: |
+          cat > .config <<'EOF'
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL_NONSHARED is not set
+          CONFIG_PACKAGE_kmod-mt76-core=m
+          CONFIG_PACKAGE_kmod-mt76-connac=m
+          CONFIG_PACKAGE_kmod-mt7615-common=m
+          CONFIG_PACKAGE_kmod-mt7615e=m
+          CONFIG_PACKAGE_kmod-mt7615-firmware=m
+          EOF
+          sed -i 's/^ *//' .config
+          make defconfig
+
+      - name: Build mt76
+        working-directory: sdk
+        run: |
+          make package/mt76/compile -j"$(nproc)" V=s || make package/mt76/compile -j1 V=s
+
+      - name: Verify the patch was applied
+        working-directory: sdk
+        run: |
+          F=$(find build_dir -path '*mt76-*/mt7615/eeprom.c' | head -1)
+          echo "Checking ${F}"
+          if grep -q 'MT_EE_EXT_PA_5G_TARGET_POWER' "${F}"; then
+            echo "ERROR: ext-PA branch still present, patch not applied"; exit 1
+          fi
+          echo "OK: ext-PA branch removed from eeprom.c"
+
+      - name: Collect packages
+        working-directory: sdk
+        run: |
+          mkdir -p ../out
+          find bin -name 'kmod-mt76-core-*.apk' -o -name 'kmod-mt76-connac-*.apk' \
+                   -o -name 'kmod-mt7615-*.apk' -o -name 'kmod-mt7615e-*.apk' \
+            | xargs -I{} cp {} ../out/
+          ls -l ../out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt76-kmods-dir853a3-${{ inputs.version }}
+          path: out/*.apk
