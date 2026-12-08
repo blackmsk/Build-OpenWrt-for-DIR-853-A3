@@ -28,7 +28,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install build dependencies
         run: |
@@ -41,13 +41,14 @@ jobs:
         timeout-minutes: 20
         run: |
           REL="releases/${VER}/targets/${TARGET}/${SUBTARGET}"
-          MIRRORS="https://downloads.openwrt.org
-          https://mirror-03.infania.net/mirror/openwrt
-          https://mirrors.tuna.tsinghua.edu.cn/openwrt
+          # 2026-12-08: Tsinghua 8.2 MB/s (OK), official server stalled after ~140 MB,
+          # infania did not resolve (removed).
+          MIRRORS="https://mirrors.tuna.tsinghua.edu.cn/openwrt
+          https://downloads.openwrt.org
           https://mirrors.ustc.edu.cn/openwrt"
 
-          # sha256sums: official server first (small file), mirrors as fallback
-          for M in $MIRRORS; do
+          # sha256sums: always from the official server first (trust anchor), mirrors only as fallback
+          for M in https://downloads.openwrt.org $MIRRORS; do
             echo "sha256sums from ${M}"
             curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 \
               "${M}/${REL}/sha256sums" -o sha256sums && break
@@ -60,7 +61,7 @@ jobs:
           for M in $MIRRORS; do
             echo "=== Trying ${M}"
             rm -f "${SDK}"
-            if curl -fL -sS --retry 2 --connect-timeout 15 \
+            if curl -fL -sS --connect-timeout 15 \
                  --speed-limit 500000 --speed-time 30 \
                  -w 'downloaded %{size_download} bytes at %{speed_download} B/s in %{time_total} s\n' \
                  -o "${SDK}" "${M}/${REL}/${SDK}"; then
@@ -74,15 +75,35 @@ jobs:
           tar --zstd -xf "${SDK}" -C sdk --strip-components=1
 
       - name: Update base feed and install mt76
+        timeout-minutes: 15
         working-directory: sdk
         run: |
+          echo "--- feeds.conf.default (original)"
+          cat feeds.conf.default
+          # git.openwrt.org can be slow from GitHub runners: use the official GitHub mirror
+          sed -i 's#https://git.openwrt.org/openwrt/openwrt.git#https://github.com/openwrt/openwrt.git#' feeds.conf.default
+          echo "--- feeds.conf.default (used)"
+          grep '^src-git base' feeds.conf.default
+
           ./scripts/feeds update base
+          if [ ! -d feeds/base/package ]; then
+            echo "ERROR: base feed was not downloaded"; ls -la feeds || true; exit 1
+          fi
+
           ./scripts/feeds install mt76
+          if [ ! -e package/feeds/base/mt76 ]; then
+            echo "ERROR: mt76 not installed from base feed"
+            find feeds/base -maxdepth 4 -type d -name 'mt76*' || true
+            exit 1
+          fi
+          ls -l package/feeds/base/mt76
 
       - name: Add patch and bump release number
         working-directory: sdk
         run: |
-          MT76_DIR=feeds/base/package/kernel/mt76
+          MT76_DIR=$(readlink -f package/feeds/base/mt76)
+          echo "mt76 package dir: ${MT76_DIR}"
+          test -f "${MT76_DIR}/Makefile" || { echo "ERROR: ${MT76_DIR}/Makefile not found"; exit 1; }
           mkdir -p "${MT76_DIR}/patches"
           cp ../patches/001-fix-expa-power.patch "${MT76_DIR}/patches/"
           sed -i -E "s/^PKG_RELEASE[:?]*=.*/PKG_RELEASE:=${CUSTOM_RELEASE}/" "${MT76_DIR}/Makefile"
