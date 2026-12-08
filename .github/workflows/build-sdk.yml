@@ -83,11 +83,13 @@ jobs:
           # git.openwrt.org can be slow from GitHub runners: use the official GitHub mirror
           sed -i 's#https://git.openwrt.org/openwrt/openwrt.git#https://github.com/openwrt/openwrt.git#' feeds.conf.default
           echo "--- feeds.conf.default (used)"
-          grep '^src-git base' feeds.conf.default
+          # the line looks like: src-git --root=package base https://...^<commit>
+          grep -E '^src-git.* base ' feeds.conf.default || true
 
           ./scripts/feeds update base
-          if [ ! -d feeds/base/package ]; then
-            echo "ERROR: base feed was not downloaded"; ls -la feeds || true; exit 1
+          # with --root=package, the feed root is the repo's package/ dir: mt76 is at feeds/base/kernel/mt76
+          if ! find feeds/base/ -path '*kernel/mt76/Makefile' 2>/dev/null | grep -q .; then
+            echo "ERROR: base feed was not downloaded (mt76 Makefile not found)"; ls -la feeds feeds/base || true; exit 1
           fi
 
           ./scripts/feeds install mt76
