@@ -38,13 +38,38 @@ jobs:
             rsync swig unzip zlib1g-dev file wget curl zstd
 
       - name: Download and verify SDK
+        timeout-minutes: 20
         run: |
-          BASE="https://downloads.openwrt.org/releases/${VER}/targets/${TARGET}/${SUBTARGET}"
-          curl -fsSL "${BASE}/sha256sums" -o sha256sums
+          REL="releases/${VER}/targets/${TARGET}/${SUBTARGET}"
+          MIRRORS="https://downloads.openwrt.org
+          https://mirror-03.infania.net/mirror/openwrt
+          https://mirrors.tuna.tsinghua.edu.cn/openwrt
+          https://mirrors.ustc.edu.cn/openwrt"
+
+          # sha256sums: official server first (small file), mirrors as fallback
+          for M in $MIRRORS; do
+            echo "sha256sums from ${M}"
+            curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 \
+              "${M}/${REL}/sha256sums" -o sha256sums && break
+          done
           SDK=$(grep -o 'openwrt-sdk-[^ ]*\.tar\.zst' sha256sums | head -1)
           echo "SDK file: ${SDK}"
-          curl -fsSLO "${BASE}/${SDK}"
-          grep " \*${SDK}$" sha256sums | sha256sum -c -
+
+          # SDK tarball: give up on a mirror if speed stays under 500 KB/s for 30 s
+          OK=0
+          for M in $MIRRORS; do
+            echo "=== Trying ${M}"
+            rm -f "${SDK}"
+            if curl -fL -sS --retry 2 --connect-timeout 15 \
+                 --speed-limit 500000 --speed-time 30 \
+                 -w 'downloaded %{size_download} bytes at %{speed_download} B/s in %{time_total} s\n' \
+                 -o "${SDK}" "${M}/${REL}/${SDK}"; then
+              if grep " \*${SDK}$" sha256sums | sha256sum -c -; then OK=1; break; fi
+            fi
+            echo "=== ${M} failed or too slow, trying next mirror"
+          done
+          [ "$OK" = 1 ] || { echo "All mirrors failed"; exit 1; }
+
           mkdir sdk
           tar --zstd -xf "${SDK}" -C sdk --strip-components=1
 
